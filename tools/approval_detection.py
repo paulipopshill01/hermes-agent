@@ -13,6 +13,7 @@ import re
 import shlex
 import tempfile
 import unicodedata
+from typing import Any, Optional
 
 from agent.file_safety import SHELL_RC_FILES
 from tools import approval_parser_budget as _parser_budget
@@ -38,6 +39,38 @@ from tools.approval_variation_selectors import _EMOJI_RANGE, _HIDDEN_VARIATION_S
 from tools.approval_wmic import WmicShadowDeleteMatcher
 
 logger = logging.getLogger("tools.approval")
+
+# ---- Conversation-derived authorization forward-guard (defense-in-depth) ------------------
+# No call site in this codebase currently derives an approval/allowlist decision from
+# conversation message content (Viktor-confirmed, 2026-11-27 memory-triage). This module is
+# nonetheless the canonical place for the dangerous-command approval gate, so the sanctioned
+# check lives here as a forward guard: ANY future feature that reads a message's content to
+# decide whether a human already authorized something (a conversation-derived allowlist, an
+# auto-approve-on-"yes" heuristic, the stalled tool-output fence-strip reconciliation) MUST
+# route through ``conversation_authorized_text()`` below, not through ``message.get("content")``
+# or ``message.get("role") == "user"`` directly.
+#
+# Why: a context-compaction summary row can legitimately carry ``role: "user"`` (see
+# ``agent.context_compressor._summary_placement``) while its content is synthesized handoff
+# text, not something a human typed -- arXiv 2611.32194 demonstrates a 91% attack success rate
+# against a request-derived authorizer that trusts a role tag alone. ``user_originated_turn_view``
+# (``agent/context_compressor.py``) is the single sanctioned, already-shipped, already-production-
+# consumed (UI projection, rewind) primitive that tells synthetic summary content apart from a
+# genuine human-authored turn, including span-aware extraction for a summary merged into a real
+# tail row. Never reimplement role/delimiter sniffing at a new call site (kanban-gate-review
+# rule 31): import and call this wrapper (or ``user_originated_turn_view`` itself) instead.
+def conversation_authorized_text(message: Any) -> Optional[str]:
+    """Return the genuine, human-authored text content of *message*, or ``None``.
+
+    ``None`` means this message's content can never satisfy an approval, allowlist, or other
+    authorization check -- regardless of its role tag or apparent phrasing -- because no genuine
+    human-authored span exists in it (e.g. a standalone compaction summary). A non-``None``
+    result is the live, human-authored content, to be evaluated by the caller's own criteria.
+    """
+    from agent.context_compressor import user_originated_turn_view
+
+    view = user_originated_turn_view(message)
+    return view.get("content") if view is not None else None
 
 # Sensitive write targets, matched via ~ / $HOME / $HERMES_HOME spellings. The resolved absolute
 # home is folded into these forms at detection time by _normalize_command_for_detection(), so no
