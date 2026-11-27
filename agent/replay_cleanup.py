@@ -196,11 +196,29 @@ _EXPIRED_CONFIRMATION_SENTINEL = (
 
 
 def is_dangerous_confirmation(content: Any) -> bool:
-    """True if user-message text contains a known dangerous confirmation phrase."""
+    """True if user-message text contains a known dangerous confirmation phrase.
+
+    ``content`` must already be flattened to a string (see ``_flatten_confirmation_text``) --
+    the raw ``content`` field may be a list-of-parts, which this silently (and intentionally)
+    treats as not-dangerous so callers must flatten first, not pass the raw field through.
+    """
     if not isinstance(content, str):
         return False
     lowered = content.strip().lower()
     return any(pattern in lowered for pattern in _DANGEROUS_CONFIRMATION_PATTERNS)
+
+
+def _flatten_confirmation_text(content: Any) -> str:
+    """Best-effort text view of message content for the dangerous-confirmation substring check.
+
+    Mirrors ``agent.context_compressor._content_text_for_contains`` (str content as-is,
+    list-of-parts joined, everything else coerced) without importing the heavier module at
+    call time for the common str case.
+    """
+    if isinstance(content, list):
+        from agent.context_compressor import _content_text_for_contains
+        return _content_text_for_contains(content)
+    return "" if content is None else content if isinstance(content, str) else str(content)
 
 
 def strip_stale_dangerous_confirmations(
@@ -210,8 +228,16 @@ def strip_stale_dangerous_confirmations(
     expiry_seconds: float = _DANGEROUS_CONFIRMATION_EXPIRY_SECONDS,
 ) -> list[dict[str, Any]]:
     """Redact IN PLACE dangerous-confirmation text older than ``expiry_seconds`` in user messages: a confirmation
-    surviving a restart reads as a fresh re-confirmation minutes later. Untimestamped messages (legacy
-    transcripts, test scaffolding) are left untouched.
+    surviving a restart reads as a fresh re-confirmation minutes later. Untimestamped messages with a genuine,
+    human-authored span (legacy transcripts, test scaffolding) are left untouched, as before.
+
+    A role="user" row is not on its own proof of a live human confirmation: a compaction summary (or other
+    synthetic scaffolding) can wear role="user" and quote a confirmation phrase without the operator ever
+    typing it (arXiv 2611.32194 -- role tags alone are not an authorization signal). So the confirmation
+    phrase is only ever evaluated against the row's genuine, human-authored span
+    (``agent.context_compressor.user_originated_turn_view``), never the raw/whole content, and a row with
+    NO genuine span at all (e.g. a standalone compaction summary) is never given a timestamp-based free
+    pass -- there is no live human origin for *any* timestamp on it to vouch for.
 
     See #59607.
     On the next inbound message — possibly a casual "are you there?" from the user minutes later — the LLM
@@ -220,10 +246,42 @@ def strip_stale_dangerous_confirmations(
     """
     if not agent_history:
         return agent_history
+    # Local import: avoids a module-load-order dependency between replay_cleanup and the
+    # (much larger) context_compressor module; nothing else in this file needs it.
+    from agent.context_compressor import user_originated_turn_view
     cleaned: list[dict[str, Any]] = []
     for msg in agent_history:
-        ts = msg.get("timestamp") if isinstance(msg, dict) and msg.get("role") == "user" else None
-        if ts is None or not is_dangerous_confirmation(msg.get("content", "")):
+        if not isinstance(msg, dict) or msg.get("role") != "user":
+            cleaned.append(msg)
+            continue
+
+        genuine = user_originated_turn_view(msg)
+        if genuine is None:
+            # No genuine human-authored span backs this row at all (standalone compaction
+            # summary, or a merged carrier whose live view failed the real-user-turn check).
+            # Any dangerous phrase here can only be synthetic (summary/scaffolding) text, never
+            # something the operator actually typed -- neutralize unconditionally. A missing or
+            # garbage timestamp must never grant this a free pass; there is no human origin for
+            # it to vouch for (#59607 regression reintroduced via compaction, F-1/F-2).
+            if is_dangerous_confirmation(_flatten_confirmation_text(msg.get("content"))):
+                cleaned.append(_redact_dangerous_confirmation(msg))
+            else:
+                cleaned.append(msg)
+            continue
+
+        # A genuine span exists (possibly merged alongside synthetic compaction-summary text on
+        # the same row). Only the GENUINE span's content counts toward the confirmation decision
+        # -- a phrase confined to the synthetic span must never count as a live confirmation, no
+        # matter how fresh the row's timestamp is, and must never cost the genuine span its own
+        # redaction verdict.
+        if not is_dangerous_confirmation(_flatten_confirmation_text(genuine.get("content"))):
+            cleaned.append(msg)
+            continue
+
+        ts = msg.get("timestamp")
+        if ts is None:
+            # Legacy genuine transcript without a stamp: pass through untouched, as before --
+            # the untimestamped free pass is restricted to rows WITH a genuine span (this one).
             cleaned.append(msg)
             continue
         # A present-but-untrustworthy stamp (corrupt, or issued in the future relative to
@@ -234,14 +292,26 @@ def strip_stale_dangerous_confirmations(
         if 0 <= age <= expiry_seconds:
             cleaned.append(msg)
             continue
-        logger.debug(
-            "Redacting stale dangerous-confirmation text in user message (age=%.1fs, expiry=%.1fs): %r",
-            age, expiry_seconds, (msg.get("content") or "")[:80],
-        )
-        redacted = dict(msg)
-        redacted["content"] = _EXPIRED_CONFIRMATION_SENTINEL
-        # The api_content sidecar carries the exact bytes sent — the confirmation itself; replaying it would undo the redaction.
-        drop_stale_api_content(redacted)
-        drop_typed_ask(redacted)  # the stamp holds the same confirmation text
-        cleaned.append(redacted)
+        cleaned.append(_redact_dangerous_confirmation(msg, age=age, expiry_seconds=expiry_seconds))
     return cleaned
+
+
+def _redact_dangerous_confirmation(
+    msg: dict[str, Any], *, age: float = math.inf, expiry_seconds: float = _DANGEROUS_CONFIRMATION_EXPIRY_SECONDS,
+) -> dict[str, Any]:
+    """Redact a whole row's content to the expired-confirmation sentinel.
+
+    Whole-content redaction for a row whose genuine span itself carried the stale phrase is the
+    existing contract. For a row with NO genuine span (synthetic-only), there is no human-authored
+    content to preserve, so whole-content redaction costs nothing extra.
+    """
+    logger.debug(
+        "Redacting stale dangerous-confirmation text in user message (age=%.1fs, expiry=%.1fs): %r",
+        age, expiry_seconds, (msg.get("content") or "")[:80],
+    )
+    redacted = dict(msg)
+    redacted["content"] = _EXPIRED_CONFIRMATION_SENTINEL
+    # The api_content sidecar carries the exact bytes sent — the confirmation itself; replaying it would undo the redaction.
+    drop_stale_api_content(redacted)
+    drop_typed_ask(redacted)  # the stamp holds the same confirmation text
+    return redacted

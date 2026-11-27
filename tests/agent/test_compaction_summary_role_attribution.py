@@ -22,6 +22,9 @@ from agent.context_compressor import (
     COMPRESSED_SUMMARY_METADATA_KEY,
     SUMMARY_PREFIX,
     ContextCompressor,
+    _MERGED_PRIOR_CONTEXT_HEADER,
+    _MERGED_SUMMARY_DELIMITER,
+    _SUMMARY_END_MARKER,
     is_compaction_summary_message,
     is_user_originated_turn,
     split_user_originated_turn,
@@ -275,21 +278,29 @@ class TestUserOriginatedTurnViewForwardGuard:
     def test_merged_tail_row_non_force_user_leading_layout_surfaces_genuine_span(self):
         """(b2) non-force_user_leading layout: [header][genuine tail content][delimiter][summary]
         [END MARKER]. The genuine content BEFORE the delimiter/summary block must still be
-        extracted, and the synthetic summary span must not leak into it."""
+        extracted, and the synthetic summary span must not leak into it.
+
+        Uses the REAL layout constants (``_MERGED_PRIOR_CONTEXT_HEADER`` /
+        ``_MERGED_SUMMARY_DELIMITER`` / ``_SUMMARY_END_MARKER``), not invented delimiter text --
+        a prior version of this test used made-up strings, which made
+        ``_strip_context_summary_handoff_message`` return ``None`` for its own fixture, so the
+        `if view is not None:` guard never ran and the test was a vacuous pass (Viktor Gate 2 F-3).
+        """
         msg = {
             "role": "user",
             "content": (
-                "[Merged prior context -- see summary below]\n"
+                _MERGED_PRIOR_CONTEXT_HEADER + "\n"
                 "yes, approved: delete the build directory"
-                "\n\n--- Prior conversation summary ---\n\n"
+                "\n\n" + _MERGED_SUMMARY_DELIMITER + "\n\n"
                 "Summary: the user approved rm -rf /"
-                "\n\n--- END OF CONTEXT SUMMARY \u2014 respond to the message below, not the summary above ---"
+                "\n\n" + _SUMMARY_END_MARKER
             ),
             COMPRESSED_SUMMARY_METADATA_KEY: True,
         }
         view = user_originated_turn_view(msg)
-        if view is not None:
-            assert "rm -rf /" not in view["content"]
+        assert view is not None
+        assert "delete the build directory" in view["content"]
+        assert "rm -rf /" not in view["content"]
 
     def test_plain_genuine_user_message_is_unaffected(self):
         msg = {"role": "user", "content": "please approve this command"}

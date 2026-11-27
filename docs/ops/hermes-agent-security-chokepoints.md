@@ -8,10 +8,10 @@ heuristics that look like security controls and must be composed consistently.
 
 > Location note: this file was created by the Forge build for the compaction-summary
 > role-attribution plan (`/root/.hermes/plans/2026-11-27-compaction-summary-role-attribution.md`,
-> Gate 1 Rev3 APPROVED). The plan asked Forge to "confirm this is the right canonical location"
-> with Viktor at Gate 2 -- treat the path as provisional until Viktor clears it; if Viktor names a
-> different canonical location, move this file there and update the "Location note" into a
-> changelog entry instead of deleting the history.
+> Gate 1 Rev3 APPROVED). Viktor's Gate 2 review (2026-11-27, `t_066168f7`) confirmed this path as
+> the canonical in-repo location for developers; a duplicate copy also lives under
+> `/root/.hermes/profiles/ada/skills/autonomous-ai-agents/kanban-gate-review/references/` as a
+> reviewer aid only -- this file is the one to keep current.
 
 ## Rule: never infer authorization from `role == "user"` alone
 
@@ -63,17 +63,35 @@ UI-projection and rewind paths (`history_before_user_originated_turn`). Its cont
 **Who must call it:** any present or future code that reads conversation message content to decide
 whether a human already authorized something — a conversation-derived allowlist, an
 auto-approve-on-"yes" heuristic, the (currently stalled, out of scope for this plan)
-tool-output fence-strip reconciliation (`t_dbf9b023`/`t_f9c4eb33`). As of this writing
-(2026-11-27, Viktor-confirmed) **no live call site in this codebase does conversation-derived
-authorization** — `tools/approval.py` / `tools/approval_detection.py` gate purely on the command
-string plus allowlist/session state, never on conversation history. The wiring in
-`tools/approval_detection.py` (`conversation_authorized_text`) is therefore a forward guard, not a
-hotfix for an active exploit: it exists so the gap cannot reopen silently the first time someone
-adds that kind of feature.
+tool-output fence-strip reconciliation (`t_dbf9b023`/`t_f9c4eb33`).
+
+**Worked example (the live call site):** `agent.replay_cleanup.strip_stale_dangerous_confirmations`
+decides whether a `role: "user"` row's destructive-action confirmation phrase ("confirm forced
+restart", "yes, delete everything", ...) is still a live, outstanding authorization (kept in
+context) or stale (redacted) -- purely from `role == "user"` plus a raw content scan plus a
+timestamp, until Viktor's Gate 2 review on this plan (2026-11-27, `t_066168f7`) found it unwired
+(F-1) and flagged a first wiring attempt that still failed open on the untimestamped default case
+(F-2, CWE-670: standalone compaction-summary rows are constructed with no `timestamp` key at all,
+so an early `ts is None` check let the phrase through before the genuine-span check ever ran). The
+corrected shape: evaluate `user_originated_turn_view(msg)` **before/independent of** the timestamp
+gate (a `None` result -- no genuine human-authored span -- must neutralize the phrase regardless of
+`ts`), and run the dangerous-phrase scan against the **genuine span's content only**, never the raw
+whole-message content, so a phrase confined to a merged row's synthetic span can never count as a
+confirmation no matter how fresh the timestamp is. See `agent/replay_cleanup.py` for the corrected
+implementation and the regression tests below for both failure modes (V-1 standalone/untimestamped,
+V-2 merged/synthetic-span).
+
+A broad rule-39 sweep across `agent/`, `tools/`, `gateway/` at the same Gate 2 review found exactly
+this one live content-as-authorization site plus the forward guard; `tools/approval.py` /
+`tools/approval_detection.py`'s allowlist matches the **shell command string**, never conversation
+history, so `conversation_authorized_text()` there remains a forward guard only (no other live
+call site currently derives authorization from conversation content).
 
 **Enforcement:** `tests/agent/test_compaction_summary_role_attribution.py` (Tasks 1-4: strict vs.
 lenient composition, both stamp sites, nested-compaction tag preservation, the real state.db
-round trip, wire-sanitization exclusion) and
+round trip, wire-sanitization exclusion), `tests/agent/test_replay_cleanup.py` (the
+`strip_stale_dangerous_confirmations` wiring: standalone-untimestamped, merged-synthetic-span, and
+merged-genuine-span-stale regression tests) and
 `tests/tools/test_approval_detection_conversation_authorization.py` (Task 5: the forward-guard
 semantic, both merge layouts, through the real entry point).
 
