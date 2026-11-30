@@ -699,3 +699,170 @@ class TestSlashCronRunSkipped:
         out = capsys.readouterr().out
         assert "Job is paused/disabled; resume it before running." in out
         assert "Triggered" not in out and "next scheduler tick" not in out
+
+
+class TestCrossProfileHint:
+    """AC1–AC3: the cross-profile default-store hint in hermes_cli/cron.py."""
+
+    @pytest.fixture
+    def default_and_profile_store(self, tmp_path, monkeypatch):
+        """Set up two stores: 'default' (has a job) and 'active profile' (empty).
+        Monkeypatches so the active profile store resolves to the empty one and
+        get_active_profile_name() returns a non-default profile name.
+        """
+        # Default store: create a job
+        from cron.jobs import create_job as _create, load_jobs as _load, save_jobs as _save
+        import os
+        default_cron = tmp_path / "default" / "cron"
+        default_cron.mkdir(parents=True)
+        monkeypatch.setattr("cron.jobs.CRON_DIR", default_cron)
+        monkeypatch.setattr("cron.jobs.JOBS_FILE", default_cron / "jobs.json")
+        monkeypatch.setattr("cron.jobs.OUTPUT_DIR", default_cron / "output")
+        job = _create(prompt="Test job", schedule="every 1h", name="test-job")
+        # Reset monkeypatches — they were only needed for create_job
+        monkeypatch.undo()
+
+        # The "active profile" store: empty cron dir
+        active_cron = tmp_path / "profile" / "cron"
+        active_cron.mkdir(parents=True)
+        (active_cron / "jobs.json").write_text('{"jobs": []}')
+        (active_cron / "output").mkdir(exist_ok=True)
+        monkeypatch.setattr("cron.jobs.CRON_DIR", active_cron)
+        monkeypatch.setattr("cron.jobs.JOBS_FILE", active_cron / "jobs.json")
+        monkeypatch.setattr("cron.jobs.OUTPUT_DIR", active_cron / "output")
+
+        # get_default_hermes_root() → default store path
+        monkeypatch.setattr(
+            "hermes_constants.get_default_hermes_root",
+            lambda *a, **kw: tmp_path / "default",
+        )
+
+        # get_active_profile_name() → non-default name
+        monkeypatch.setattr(
+            "hermes_cli.profiles.get_active_profile_name",
+            lambda: "forge",
+        )
+
+        return {"job_id": job["id"], "tmp_path": tmp_path}
+
+    def test_hint_appears_on_run_from_non_default_profile(
+        self, default_and_profile_store, capsys
+    ):
+        """AC1: job present only in default store, run from non-default profile → hint."""
+        job_id = default_and_profile_store["job_id"]
+        from hermes_cli.cron import _job_action
+        result = _job_action("run", job_id, "Ran")
+        out = capsys.readouterr().out
+        # Should have failed (job not found in active profile) AND shown the hint
+        assert result == 1
+        assert "Failed to run job" in out
+        assert "Tip:" in out
+        assert job_id in out
+        assert "hermes cron run" in out
+        assert "HERMES_PROFILE=default" in out
+
+    def test_hint_appears_on_pause_from_non_default_profile(
+        self, default_and_profile_store, capsys
+    ):
+        """AC1: pause variant."""
+        job_id = default_and_profile_store["job_id"]
+        from hermes_cli.cron import _job_action
+        result = _job_action("pause", job_id, "Paused")
+        out = capsys.readouterr().out
+        assert result == 1
+        assert "Failed to pause job" in out
+        assert "Tip:" in out
+        assert "hermes cron pause" in out
+
+    def test_hint_appears_on_remove_from_non_default_profile(
+        self, default_and_profile_store, capsys
+    ):
+        """AC1: remove variant."""
+        job_id = default_and_profile_store["job_id"]
+        from hermes_cli.cron import _job_action
+        result = _job_action("remove", job_id, "Removed")
+        out = capsys.readouterr().out
+        assert result == 1
+        assert "Failed to remove job" in out
+        assert "Tip:" in out
+        assert "hermes cron remove" in out
+
+    def test_hint_appears_on_resume_from_non_default_profile(
+        self, default_and_profile_store, capsys
+    ):
+        """AC1: resume variant (without flags → _job_action)."""
+        job_id = default_and_profile_store["job_id"]
+        from hermes_cli.cron import _job_action
+        result = _job_action("resume", job_id, "Resumed")
+        out = capsys.readouterr().out
+        assert result == 1
+        assert "Failed to resume job" in out
+        assert "Tip:" in out
+        assert "hermes cron resume" in out
+
+    def test_hint_on_edit_from_non_default_profile(
+        self, default_and_profile_store, capsys
+    ):
+        """AC1b: edit subcommand shows hint via direct resolve_job_ref() path."""
+        job_id = default_and_profile_store["job_id"]
+        from argparse import Namespace
+        from hermes_cli.cron import cron_edit
+        result = cron_edit(Namespace(
+            job_id=job_id,
+            schedule=None, prompt=None, name=None, deliver=None,
+            repeat=None, skill=None, skills=None, clear_skills=False,
+            add_skills=None, remove_skills=None, script=None, workdir=None,
+            no_agent=None, model=None, provider=None, base_url=None,
+            context_from=None,
+        ))
+        out = capsys.readouterr().out
+        assert result == 1
+        assert "Job not found" in out
+        assert "Tip:" in out
+        assert "hermes cron edit" in out
+
+    def test_hint_on_resume_run_now_from_non_default_profile(
+        self, default_and_profile_store, capsys, monkeypatch
+    ):
+        """AC1b: resume --run-now shows hint via direct resolve_job_ref() path."""
+        job_id = default_and_profile_store["job_id"]
+        from argparse import Namespace
+        # monkeypatch rearm_oneshot to return None (job not found)
+        # rearm_oneshot is imported lazily inside cron_resume from cron.jobs
+        monkeypatch.setattr("cron.jobs.rearm_oneshot", lambda *a, **kw: None)
+        from hermes_cli.cron import cron_resume
+        result = cron_resume(Namespace(
+            job_id=job_id, run_now=True, run_at=None,
+        ))
+        out = capsys.readouterr().out
+        assert result == 1
+        assert "Job not found" in out
+        assert "Tip:" in out
+        assert "hermes cron resume" in out
+
+    def test_no_hint_when_job_absent_from_both_stores(
+        self, default_and_profile_store, capsys
+    ):
+        """AC2: job absent from both stores → no hint, error text unchanged."""
+        from hermes_cli.cron import _job_action
+        result = _job_action("run", "nonexistent-job-id", "Ran")
+        out = capsys.readouterr().out
+        assert result == 1
+        assert "Failed to run job" in out
+        assert "Tip:" not in out
+        assert "HERMES_PROFILE" not in out
+
+    def test_no_hint_when_profile_is_default(
+        self, default_and_profile_store, capsys, monkeypatch
+    ):
+        """AC3: active profile IS default → no hint (store lookup already succeeds)."""
+        monkeypatch.setattr(
+            "hermes_cli.profiles.get_active_profile_name",
+            lambda: "default",
+        )
+        from hermes_cli.cron import _job_action
+        result = _job_action("run", "nonexistent-job-id", "Ran")
+        out = capsys.readouterr().out
+        assert result == 1
+        assert "Failed to run job" in out
+        assert "Tip:" not in out
