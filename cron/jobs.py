@@ -1900,7 +1900,11 @@ def create_job(
     }
     # Optional keys are persisted only when explicitly set: an absent key falls back to global
     # config (attach/reasoning) or to ``deliver`` (failure_deliver), byte-identical to pre-feature
-    # jobs.
+    # jobs. Default failure_deliver to the fleet Buzz channel when a non-local deliver is set
+    # but failure_deliver is not explicitly provided — prevents silent failure-report loss
+    # on new jobs (CWE-778, sweep-62 closure). Override with explicit failure_deliver=... on create.
+    if f["failure_deliver"] is None and deliver and deliver not in ("local", "", "origin"):
+        f["failure_deliver"] = "buzz:d90e2100-b5d1-4541-81c7-e7d21f6b0058"
     for key, value in (
         ("attach_to_session", normalized_attach), ("reasoning_effort", normalized_reasoning_effort),
         ("failure_deliver", f["failure_deliver"]), ("interpreter", f["interpreter"]),
