@@ -34,6 +34,41 @@ def _cron_api(**kwargs):
     return json.loads(cronjob_tool(**kwargs))
 
 
+def _hint_default_store(subcommand: str, job_id: str) -> None:
+    """Read-only hint: if the active profile is not 'default' and the job ID exists
+    in the default profile's store, print a one-line tip with the override invocation.
+
+    This runs AFTER the existing lookup has already failed, at the CLI print layer
+    only. It NEVER touches tools/cronjob_tools.py or alters any error string the
+    shared cronjob tool returns to programmatic callers.
+    """
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        if get_active_profile_name() == "default":
+            return
+
+        from hermes_constants import get_default_hermes_root
+        from cron.jobs import load_jobs, use_cron_store
+        with use_cron_store(get_default_hermes_root()):
+            default_jobs = load_jobs()
+
+        if not any(j.get("id") == job_id for j in default_jobs):
+            return
+
+        override = (
+            "env -u HERMES_GATEWAY_PROFILE_PIN -u HERMES_SESSION_PROFILE "
+            "-u HERMES_HOME HERMES_PROFILE=default"
+        )
+        print(color(
+            f"  Tip: job {job_id} exists in the default/shared store. "
+            f"Run or manage it with:\n"
+            f"    {override} hermes cron {subcommand} {job_id}",
+            Colors.YELLOW))
+    except Exception:
+        # Best-effort, read-only hint — never block the main error path.
+        pass
+
+
 def _active_cron_provider_name() -> str:
     """Resolved cron scheduler provider name ('builtin', 'chronos', …); 'builtin' on failure."""
     try:
@@ -846,6 +881,7 @@ def cron_edit(args):
             print(f"  {m['id']}  (name: {m.get('name')!r})")
         return 1
     if not job:
+        _hint_default_store("edit", args.job_id)
         print(color(f"Job not found: {args.job_id}", Colors.RED))
         return 1
     existing_skills = list(job.get("skills") or ([job["skill"]] if job.get("skill") else []))
@@ -897,6 +933,7 @@ def _job_action(action: str, job_id: str, success_verb: str) -> int:
         if _stateless_token is not None:
             _SESSION_ASYNC_DELIVERY.reset(_stateless_token)
     if not result.get("success"):
+        _hint_default_store(action, job_id)
         print(color(f"Failed to {action} job: {result.get('error', 'unknown error')}", Colors.RED))
         return 1
     job = result.get("job") or result.get("removed_job") or {}
@@ -945,6 +982,7 @@ def cron_resume(args) -> int:
         print(color(f"Failed to re-arm job: {exc}", Colors.RED))
         return 1
     if not job:
+        _hint_default_store("resume", args.job_id)
         print(color(f"Job not found: {args.job_id}", Colors.RED))
         return 1
     print(color(f"Re-armed job: {job.get('name', args.job_id)} ({args.job_id})", Colors.GREEN)
